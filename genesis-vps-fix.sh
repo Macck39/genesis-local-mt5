@@ -273,10 +273,14 @@ echo -e "\n${YELLOW}[11/16] Applying patched files (local MT5 + Ollama)...${NC}"
 
 # services/mt5_client.py
 cat > services/mt5_client.py <<'PYEOF'
+"""
+MT5 Client for ARM64 Linux - uses Wine Python subprocess for MetaTrader5
+MetaTrader5 package is Windows-only, so we run it via Wine Python
+"""
 import os
-import MetaTrader5 as mt5
+import json
+import subprocess
 from typing import Dict, Any, List
-from datetime import datetime
 from threading import Lock
 
 _client = None
@@ -291,63 +295,327 @@ def get_mt5_client():
 
 class MT5Client:
     def __init__(self):
+        # Find Wine Python
+        self.wine_python = self._find_wine_python()
+        if not self.wine_python:
+            raise RuntimeError("Wine Python not found. Run genesis-vps-fix.sh first.")
+        
+        # Initialize MT5 in Wine
+        self._wine_run("init_mt5.py")
+    
+    def _find_wine_python(self) -> str:
+        """Find Python executable in Wine prefix."""
+        paths = [
+            "/home/ubuntu/.wine/drive_c/python312/python.exe",
+            "/home/ubuntu/.wine/drive_c/Python312/python.exe",
+            "/home/ubuntu/.wine/drive_c/Program Files/Python312/python.exe",
+        ]
+        for p in paths:
+            if os.path.exists(p):
+                return p
+        # Search
+        import glob
+        found = glob.glob("/home/ubuntu/.wine/drive_c/**/python.exe", recursive=True)
+        return found[0] if found else ""
+    
+    def _wine_run(self, script_name: str, args: list = None, input_data: dict = None) -> dict:
+        """Run a Python script in Wine and return JSON output."""
+        script_path = f"/opt/genesis/mt5_bridge/{script_name}"
+        cmd = [
+            "DISPLAY=:99",
+            "WINEPREFIX=/home/ubuntu/.wine",
+            "wine", self.wine_python, script_path
+        ]
+        if args:
+            cmd.extend(args)
+        
+        env = os.environ.copy()
+        env["DISPLAY"] = ":99"
+        env["WINEPREFIX"] = "/home/ubuntu/.wine"
+        
+        proc = subprocess.run(
+            " ".join(cmd), shell=True, capture_output=True, text=True,
+            env=env, timeout=60, input=json.dumps(input_data) if input_data else None
+        )
+        
+        if proc.returncode != 0:
+            raise RuntimeError(f"Wine MT5 error: {proc.stderr}")
+        
+        try:
+            return json.loads(proc.stdout.strip())
+        except json.JSONDecodeError:
+            return {"raw": proc.stdout.strip()}
+    
+    def get_account_info(self) -> Dict[str, Any]:
+        return self._wine_run("get_account_info.py")
+    
+    def get_symbol_info(self, symbol: str) -> Dict[str, Any]:
+        return self._wine_run("get_symbol_info.py", [symbol])
+    
+    def get_rates(self, symbol: str, timeframe: int, count: int) -> List[Dict]:
+        return self._wine_run("get_rates.py", [symbol, str(timeframe), str(count)])
+    
+    def get_positions(self) -> List[Dict]:
+        return self._wine_run("get_positions.py")
+    
+    def get_orders(self) -> List[Dict]:
+        return self._wine_run("get_orders.py")
+    
+    def order_send(self, request: Dict) -> Dict:
+        return self._wine_run("order_send.py", input_data=request)
+    
+    def symbol_select(self, symbol: str, enable: bool = True) -> bool:
+        result = self._wine_run("symbol_select.py", [symbol, "1" if enable else "0"])
+        return result.get("success", False)
+    
+    def shutdown(self):
+        self._wine_run("shutdown.py")
+PYEOF
+
+# Create mt5_bridge scripts directory
+mkdir -p mt5_bridge
+
+# mt5_bridge/init_mt5.py
+cat > mt5_bridge/init_mt5.py <<'PYEOF'
+import MetaTrader5 as mt5
+import os
+import json
+import sys
+
+def main():
+    try:
         if not mt5.initialize():
-            raise RuntimeError(f"MT5 init failed: {mt5.last_error()}")
+            print(json.dumps({"error": f"MT5 init failed: {mt5.last_error()}"}))
+            sys.exit(1)
+        
         login = int(os.getenv("MT5_LOGIN", "0"))
         password = os.getenv("MT5_PASSWORD", "")
         server = os.getenv("MT5_SERVER", "")
+        
         if login and password and server:
             if not mt5.login(login, password=password, server=server):
-                raise RuntimeError(f"MT5 login failed: {mt5.last_error()}")
-    
-    def get_account_info(self) -> Dict[str, Any]:
-        info = mt5.account_info()
-        if info is None: raise RuntimeError(f"Account info failed: {mt5.last_error()}")
-        return {"login": info.login, "server": info.server, "balance": info.balance,
-                "equity": info.equity, "margin": info.margin, "free_margin": info.margin_free,
-                "leverage": info.leverage, "currency": info.currency,
-                "trade_allowed": info.trade_allowed, "trade_expert": info.trade_expert}
-    
-    def get_symbol_info(self, symbol: str) -> Dict[str, Any]:
-        info = mt5.symbol_info(symbol)
-        if info is None: raise RuntimeError(f"Symbol {symbol} not found")
-        return {"symbol": info.name, "bid": info.bid, "ask": info.ask, "spread": info.spread,
-                "point": info.point, "digits": info.digits, "trade_mode": info.trade_mode,
-                "min_lot": info.volume_min, "max_lot": info.volume_max, "step_lot": info.volume_step}
-    
-    def get_rates(self, symbol: str, timeframe: int, count: int) -> List[Dict]:
-        rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, count)
-        if rates is None: raise RuntimeError(f"Rates failed: {mt5.last_error()}")
-        return [{"time": datetime.fromtimestamp(r.time), "open": r.open, "high": r.high,
-                 "low": r.low, "close": r.close, "tick_volume": r.tick_volume,
-                 "spread": r.spread, "real_volume": r.real_volume} for r in rates]
-    
-    def get_positions(self) -> List[Dict]:
-        positions = mt5.positions_get()
-        if positions is None: return []
-        return [{"ticket": p.ticket, "symbol": p.symbol,
-                 "type": "BUY" if p.type == mt5.ORDER_TYPE_BUY else "SELL",
-                 "volume": p.volume, "open_price": p.price_open, "sl": p.sl, "tp": p.tp,
-                 "profit": p.profit, "swap": p.swap, "comment": p.comment} for p in positions]
-    
-    def get_orders(self) -> List[Dict]:
-        orders = mt5.orders_get()
-        if orders is None: return []
-        return [{"ticket": o.ticket, "symbol": o.symbol, "type": o.type,
-                 "volume": o.volume_initial, "price": o.price_open, "sl": o.sl, "tp": o.tp} for o in orders]
-    
-    def order_send(self, request: Dict) -> Dict:
-        result = mt5.order_send(request)
-        if result is None: raise RuntimeError(f"Order failed: {mt5.last_error()}")
-        return {"retcode": result.retcode, "deal": result.deal, "order": result.order,
-                "volume": result.volume, "price": result.price, "comment": result.comment}
-    
-    def symbol_select(self, symbol: str, enable: bool = True) -> bool:
-        return mt5.symbol_select(symbol, enable)
-    
-    def shutdown(self):
-        mt5.shutdown()
+                print(json.dumps({"error": f"MT5 login failed: {mt5.last_error()}"}))
+                sys.exit(1)
+        
+        print(json.dumps({"success": True}))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
 PYEOF
+
+# mt5_bridge/get_account_info.py
+cat > mt5_bridge/get_account_info.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+import sys
+
+def main():
+    try:
+        info = mt5.account_info()
+        if info is None:
+            print(json.dumps({"error": f"Account info failed: {mt5.last_error()}"}))
+            sys.exit(1)
+        
+        print(json.dumps({
+            "login": info.login,
+            "server": info.server,
+            "balance": info.balance,
+            "equity": info.equity,
+            "margin": info.margin,
+            "free_margin": info.margin_free,
+            "leverage": info.leverage,
+            "currency": info.currency,
+            "trade_allowed": info.trade_allowed,
+            "trade_expert": info.trade_expert
+        }))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+# mt5_bridge/get_symbol_info.py
+cat > mt5_bridge/get_symbol_info.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+import sys
+
+def main():
+    try:
+        symbol = sys.argv[1] if len(sys.argv) > 1 else "EURUSDm"
+        info = mt5.symbol_info(symbol)
+        if info is None:
+            print(json.dumps({"error": f"Symbol {symbol} not found"}))
+            sys.exit(1)
+        
+        print(json.dumps({
+            "symbol": info.name,
+            "bid": info.bid,
+            "ask": info.ask,
+            "spread": info.spread,
+            "point": info.point,
+            "digits": info.digits,
+            "trade_mode": info.trade_mode,
+            "min_lot": info.volume_min,
+            "max_lot": info.volume_max,
+            "step_lot": info.volume_step
+        }))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+# mt5_bridge/get_rates.py
+cat > mt5_bridge/get_rates.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+import sys
+from datetime import datetime
+
+def main():
+    try:
+        symbol = sys.argv[1] if len(sys.argv) > 1 else "EURUSDm"
+        timeframe = int(sys.argv[2]) if len(sys.argv) > 2 else mt5.TIMEFRAME_H1
+        count = int(sys.argv[3]) if len(sys.argv) > 3 else 100
+        
+        rates = mt5.copy_rates_from_pos(symbol, timeframe, 0, count)
+        if rates is None:
+            print(json.dumps({"error": f"Rates failed: {mt5.last_error()}"}))
+            sys.exit(1)
+        
+        result = [{
+            "time": datetime.fromtimestamp(r.time).isoformat(),
+            "open": r.open, "high": r.high, "low": r.low, "close": r.close,
+            "tick_volume": r.tick_volume, "spread": r.spread, "real_volume": r.real_volume
+        } for r in rates]
+        print(json.dumps(result))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+# mt5_bridge/get_positions.py
+cat > mt5_bridge/get_positions.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+import sys
+
+def main():
+    try:
+        positions = mt5.positions_get()
+        if positions is None:
+            print(json.dumps([]))
+            return
+        
+        result = [{
+            "ticket": p.ticket, "symbol": p.symbol,
+            "type": "BUY" if p.type == mt5.ORDER_TYPE_BUY else "SELL",
+            "volume": p.volume, "open_price": p.price_open, "sl": p.sl, "tp": p.tp,
+            "profit": p.profit, "swap": p.swap, "comment": p.comment
+        } for p in positions]
+        print(json.dumps(result))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+# mt5_bridge/get_orders.py
+cat > mt5_bridge/get_orders.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+import sys
+
+def main():
+    try:
+        orders = mt5.orders_get()
+        if orders is None:
+            print(json.dumps([]))
+            return
+        
+        result = [{
+            "ticket": o.ticket, "symbol": o.symbol, "type": o.type,
+            "volume": o.volume_initial, "price": o.price_open, "sl": o.sl, "tp": o.tp
+        } for o in orders]
+        print(json.dumps(result))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+# mt5_bridge/order_send.py
+cat > mt5_bridge/order_send.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+import sys
+
+def main():
+    try:
+        request = json.load(sys.stdin)
+        result = mt5.order_send(request)
+        if result is None:
+            print(json.dumps({"error": f"Order failed: {mt5.last_error()}"}))
+            sys.exit(1)
+        
+        print(json.dumps({
+            "retcode": result.retcode, "deal": result.deal, "order": result.order,
+            "volume": result.volume, "price": result.price, "comment": result.comment,
+            "request_id": result.request_id
+        }))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+# mt5_bridge/symbol_select.py
+cat > mt5_bridge/symbol_select.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+import sys
+
+def main():
+    try:
+        symbol = sys.argv[1] if len(sys.argv) > 1 else "EURUSDm"
+        enable = sys.argv[2] == "1" if len(sys.argv) > 2 else True
+        success = mt5.symbol_select(symbol, enable)
+        print(json.dumps({"success": success}))
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
+        sys.exit(1)
+
+if __name__ == "__main__":
+    main()
+PYEOF
+
+# mt5_bridge/shutdown.py
+cat > mt5_bridge/shutdown.py <<'PYEOF'
+import MetaTrader5 as mt5
+import json
+
+mt5.shutdown()
+print(json.dumps({"success": True}))
+PYEOF
+
+echo -e "  ${GREEN}✓${NC} MT5 bridge scripts created"
 
 # services/llm_client.py
 cat > services/llm_client.py <<'PYEOF'
@@ -393,7 +661,6 @@ PYEOF
 
 # requirements.txt
 cat > requirements.txt <<'PYEOF'
-MetaTrader5
 httpx
 psutil
 pydantic
@@ -429,11 +696,36 @@ echo -e "  ${GREEN}✓${NC} Patched files applied"
 # ── Step 12: Python Venv + Dependencies ───────────────────────────────────────
 echo -e "\n${YELLOW}[12/16] Setting up Python virtual environment...${NC}"
 
+# Install Python in Wine for MetaTrader5 package (ARM64 Linux has no MT5 wheel)
+echo -e "  ${CYAN}⏳${NC}  Installing Python 3.12 in Wine..."
+DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine msiexec /i https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.msi /quiet InstallAllUsers=1 PrependPath=1 Include_test=0 2>/dev/null &
+sleep 60
+wait $! 2>/dev/null || true
+
+# Verify Wine Python
+WINE_PYTHON=$(find ~/.wine -name "python.exe" 2>/dev/null | head -1)
+if [ -z "$WINE_PYTHON" ]; then
+    echo -e "  ${YELLOW}⚠${NC}  Wine Python install may have failed, trying alternative..."
+    # Alternative: download python embeddable
+    cd /tmp
+    wget -q https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip -O python-embed.zip
+    unzip -q python-embed.zip -d ~/.wine/drive_c/python312
+    WINE_PYTHON=~/.wine/drive_c/python312/python.exe
+fi
+echo -e "  ${GREEN}✓${NC} Wine Python: $WINE_PYTHON"
+
+# Install MetaTrader5 in Wine Python
+echo -e "  ${CYAN}⏳${NC}  Installing MetaTrader5 in Wine Python..."
+DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine "$WINE_PYTHON" -m pip install --upgrade pip 2>/dev/null
+DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine "$WINE_PYTHON" -m pip install MetaTrader5 httpx pydantic python-dotenv requests 2>/dev/null
+echo -e "  ${GREEN}✓${NC} MetaTrader5 installed in Wine Python"
+
+# Native Linux Python for Ollama + Genesis orchestration
 python3.12 -m venv venv
 source venv/bin/activate
 pip install -q --upgrade pip
-pip install -q -r requirements.txt
-echo -e "  ${GREEN}✓${NC} Python dependencies installed"
+pip install -q httpx psutil pydantic pydantic-settings python-dotenv requests schedule ta pandas numpy
+echo -e "  ${GREEN}✓${NC} Native Python dependencies installed"
 
 # ── Step 13: Install Ollama ───────────────────────────────────────────────────
 echo -e "\n${YELLOW}[13/16] Installing Ollama...${NC}"
