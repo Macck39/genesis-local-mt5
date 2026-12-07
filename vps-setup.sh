@@ -65,7 +65,6 @@ sudo apt-get install -y -qq \
     libegl1 \
     libegl-mesa0 \
     libgl1 \
-    libgl1-mesa-glx \
     libgbm1 \
     libdrm2 \
     mesa-vulkan-drivers \
