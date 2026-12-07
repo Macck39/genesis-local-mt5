@@ -124,6 +124,8 @@ if xdpyinfo -display :99 >/dev/null 2>&1; then
 else
     echo -e "  ${RED}✗${NC} Xvfb failed to start on :99!"
     sudo systemctl status xvfb-mt5 --no-pager
+    echo -e "  ${CYAN}ℹ${NC}  Checking Xvfb logs..."
+    journalctl -u xvfb-mt5 --no-pager -n 20
     exit 1
 fi
 
@@ -134,6 +136,15 @@ echo -e "\n${YELLOW}[4/8] Creating clean ARM64 Wine prefix...${NC}"
 rm -rf ~/.wine
 echo -e "  ${CYAN}⏳${NC}  Initializing Wine prefix with DISPLAY=:99..."
 DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine WINEARCH=win64 wine wineboot --init
+
+# Wait for wineserver to settle (critical on ARM64)
+echo -e "  ${CYAN}⏳${NC}  Waiting for wineserver to stabilize..."
+for i in {1..30}; do
+    if ! pgrep -f "wineserver" >/dev/null 2>&1; then
+        break
+    fi
+    sleep 1
+done
 sleep 5
 
 # Verify ARM64 DLLs
@@ -152,8 +163,9 @@ if [ ! -f "mt5setup.exe" ]; then
     wget -q https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe
 fi
 
-echo -e "  ${CYAN}⏳${NC}  Launching MT5 installer in background with DISPLAY=:99..."
+echo -e "  ${CYAN}⏳${NC}  Launching MT5 installer with DISPLAY=:99..."
 DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine mt5setup.exe /auto &
+INSTALLER_PID=$!
 
 echo -e "  ${CYAN}⏳${NC}  Waiting for terminal64.exe to appear (polling up to 180s)..."
 MT5_FOUND=0
@@ -171,13 +183,20 @@ echo ""
 
 if [ $MT5_FOUND -eq 0 ]; then
     echo -e "  ${RED}✗${NC} MT5 installation timed out after 180 seconds!"
-    echo -e "  Checking Wine logs..."
+    echo -e "  Killing installer (PID: $INSTALLER_PID) and wine processes..."
+    kill $INSTALLER_PID 2>/dev/null || true
+    sleep 2
     DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wineserver -k 2>/dev/null || true
+    pkill -f "mt5setup.exe" 2>/dev/null || true
     exit 1
 fi
 
-# Clean up installer background processes
-sleep 10
+# Wait for installer process to exit cleanly
+echo -e "  ${CYAN}⏳${NC}  Waiting for installer to finalize..."
+wait $INSTALLER_PID 2>/dev/null || true
+sleep 5
+
+# Clean up any remaining wine processes
 DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wineserver -k 2>/dev/null || true
 sleep 3
 echo -e "  ${GREEN}✓${NC} MT5 terminal ready"
