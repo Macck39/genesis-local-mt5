@@ -61,11 +61,23 @@ sudo apt-get install -y -qq \
     libxext6 \
     libxrender1 \
     libxrandr2 \
-    libxinerama1
+    libxinerama1 \
+    libegl1 \
+    libegl-mesa0 \
+    libgl1 \
+    libgl1-mesa-glx \
+    libgbm1 \
+    libdrm2 \
+    mesa-vulkan-drivers \
+    vulkan-tools
 
 # Ensure /tmp/.X11-unix exists with world-writable permissions
 sudo mkdir -p /tmp/.X11-unix
 sudo chmod 1777 /tmp/.X11-unix
+
+# Create render node for software rendering (critical for headless ARM64)
+sudo mkdir -p /dev/dri
+sudo chmod 666 /dev/dri/renderD128 2>/dev/null || true
 
 # ── Step 2: Install Hangover Wine 11.4 (ARM64) ────────────────────────────────
 echo -e "\n${YELLOW}[2/8] Installing Hangover Wine 11.4 (ARM64)...${NC}"
@@ -164,6 +176,12 @@ if [ ! -f "mt5setup.exe" ]; then
 fi
 
 echo -e "  ${CYAN}⏳${NC}  Launching MT5 installer with DISPLAY=:99..."
+
+# Force software rendering for headless ARM64 (fixes libEGL/Vulkan errors)
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+
 DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine mt5setup.exe /auto &
 INSTALLER_PID=$!
 
@@ -235,6 +253,11 @@ echo -e "\n${YELLOW}[8/8] Setting up systemd service for 24/7 MT5...${NC}"
 # MT5 start wrapper
 cat > /home/ubuntu/start-mt5-live.sh <<'EOF'
 #!/bin/bash
+# Force software rendering for headless ARM64
+export LIBGL_ALWAYS_SOFTWARE=1
+export GALLIUM_DRIVER=llvmpipe
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+
 DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine \
 "/home/ubuntu/.wine/drive_c/Program Files/MetaTrader 5/terminal64.exe" \
 /portable "/config:C:\\windows\\temp\\live.ini"
