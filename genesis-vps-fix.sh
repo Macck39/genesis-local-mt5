@@ -54,7 +54,7 @@ rm -rf ~/.wine
 echo -e "\n${YELLOW}[2/16] Installing base packages...${NC}"
 sudo apt-get update -qq
 sudo apt-get install -y -qq \
-    curl wget git xvfb x11-utils \
+    curl wget git xvfb x11-utils unzip \
     libx11-6 libxext6 libxrender1 libxrandr2 libxinerama1 \
     libegl1 libegl-mesa0 libgl1 libgbm1 libdrm2 \
     mesa-vulkan-drivers vulkan-tools \
@@ -696,23 +696,25 @@ echo -e "  ${GREEN}✓${NC} Patched files applied"
 # ── Step 12: Python Venv + Dependencies ───────────────────────────────────────
 echo -e "\n${YELLOW}[12/16] Setting up Python virtual environment...${NC}"
 
-# Install Python in Wine for MetaTrader5 package (ARM64 Linux has no MT5 wheel)
-echo -e "  ${CYAN}⏳${NC}  Installing Python 3.12 in Wine..."
-DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine msiexec /i https://www.python.org/ftp/python/3.12.7/python-3.12.7-amd64.msi /quiet InstallAllUsers=1 PrependPath=1 Include_test=0 2>/dev/null &
-sleep 60
-wait $! 2>/dev/null || true
+# Clean tmp first (remove old installers)
+echo -e "  ${CYAN}🧹${NC}  Cleaning /tmp..."
+rm -f /tmp/hangover.tar /tmp/mt5setup.exe /tmp/python-embed.zip /tmp/python-*.msi 2>/dev/null || true
 
-# Verify Wine Python
-WINE_PYTHON=$(find ~/.wine -name "python.exe" 2>/dev/null | head -1)
-if [ -z "$WINE_PYTHON" ]; then
-    echo -e "  ${YELLOW}⚠${NC}  Wine Python install may have failed, trying alternative..."
-    # Alternative: download python embeddable
-    cd /tmp
-    wget -q https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip -O python-embed.zip
-    unzip -q python-embed.zip -d ~/.wine/drive_c/python312
-    WINE_PYTHON=~/.wine/drive_c/python312/python.exe
-fi
+# Install Python in Wine using embeddable zip (reliable, no MSI issues)
+echo -e "  ${CYAN}⏳${NC}  Installing Python 3.12 embeddable in Wine..."
+cd /tmp
+wget -q https://www.python.org/ftp/python/3.12.7/python-3.12.7-embed-amd64.zip -O python-embed.zip
+unzip -q python-embed.zip -d ~/.wine/drive_c/python312
+
+# Fix python312._pth to enable site-packages
+echo "import site" >> ~/.wine/drive_c/python312/python312._pth
+
+WINE_PYTHON=~/.wine/drive_c/python312/python.exe
 echo -e "  ${GREEN}✓${NC} Wine Python: $WINE_PYTHON"
+
+# Install pip in Wine Python
+echo -e "  ${CYAN}⏳${NC}  Installing pip in Wine Python..."
+DISPLAY=:99 WINEPREFIX=/home/ubuntu/.wine wine "$WINE_PYTHON" -m ensurepip --upgrade 2>/dev/null
 
 # Install MetaTrader5 in Wine Python
 echo -e "  ${CYAN}⏳${NC}  Installing MetaTrader5 in Wine Python..."
@@ -752,8 +754,18 @@ else
     echo -e "  ${GREEN}✓${NC} Tailscale already installed"
 fi
 
-# ── Step 15: Enable Swap (Recommended for 24GB RAM) ───────────────────────────
-echo -e "\n${YELLOW}[15/16] Configuring swap...${NC}"
+# ── Step 15: Install Aider for Development (Optional) ─────────────────────────
+echo -e "\n${YELLOW}[15/16] Installing Aider for development...${NC}"
+if ! command -v aider &>/dev/null; then
+    source /opt/genesis/venv/bin/activate
+    pip install -q aider-chat
+    echo -e "  ${GREEN}✓${NC} Aider installed (use: aider --model ollama/qwen2.5:7b-instruct-q4_K_M)"
+else
+    echo -e "  ${GREEN}✓${NC} Aider already installed"
+fi
+
+# ── Step 16: Enable Swap (Recommended for 24GB RAM) ───────────────────────────
+echo -e "\n${YELLOW}[16/17] Configuring swap...${NC}"
 if [ ! -f /swapfile ]; then
     sudo fallocate -l 8G /swapfile
     sudo chmod 600 /swapfile
@@ -765,8 +777,8 @@ else
     echo -e "  ${CYAN}ℹ${NC} Swap already exists"
 fi
 
-# ── Step 16: Firewall (UFW) ───────────────────────────────────────────────────
-echo -e "\n${YELLOW}[16/16] Configuring firewall...${NC}"
+# ── Step 17: Firewall (UFW) ───────────────────────────────────────────────────
+echo -e "\n${YELLOW}[17/17] Configuring firewall...${NC}"
 sudo ufw allow 22/tcp >/dev/null 2>&1 || true
 sudo ufw allow 41641/udp >/dev/null 2>&1 || true  # Tailscale
 sudo ufw --force enable >/dev/null 2>&1 || true
@@ -783,10 +795,12 @@ echo -e "    ${GREEN}✓${NC} Hangover Wine 11.4 (ARM64)"
 echo -e "    ${GREEN}✓${NC} MetaTrader 5 (in ~/.wine)"
 echo -e "    ${GREEN}✓${NC} Xvfb on :99 (systemd service)"
 echo -e "    ${GREEN}✓${NC} Ollama + qwen2.5:7b-instruct-q4_K_M"
-echo -e "    ${GREEN}✓${NC} Python 3.12 + venv + dependencies"
+echo -e "    ${GREEN}✓${NC} Python 3.12 + venv + dependencies (native)"
+echo -e "    ${GREEN}✓${NC} Wine Python 3.12 + MetaTrader5 (for MT5 bridge)"
 echo -e "    ${GREEN}✓${NC} Genesis repo with local MT5 + Ollama patches"
 echo -e "    ${GREEN}✓${NC} MT5 systemd service (mt5-live)"
 echo -e "    ${GREEN}✓${NC} 8GB swap + UFW firewall"
+echo -e "    ${GREEN}✓${NC} Aider (AI coding assistant with Ollama)"
 echo ""
 echo -e "  ${BOLD}${YELLOW}REQUIRED NEXT STEPS:${NC}"
 echo ""
@@ -812,6 +826,10 @@ echo -e "     ${CYAN}python -m core.genesis_autonomous --once${NC}"
 echo ""
 echo -e "  ${CYAN}6.${NC} Enable automation:"
 echo -e "     ${CYAN}bash install.sh${NC}"
+echo ""
+echo -e "  ${CYAN}7.${NC} Development with Aider:"
+echo -e "     ${CYAN}cd /opt/genesis && source venv/bin/activate${NC}"
+echo -e "     ${CYAN}aider --model ollama/qwen2.5:7b-instruct-q4_K_M${NC}"
 echo ""
 echo -e "  ${BOLD}Monitor:${NC}"
 echo -e "    ${CYAN}tail -f /var/log/hermes/autonomous.log${NC}"
